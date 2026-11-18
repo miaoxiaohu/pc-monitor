@@ -22,6 +22,7 @@ pc_monitor/
 ├─ stop.bat                   停止
 ├─ selftest.bat               摄像头与人脸检测自检
 ├─ autostart.bat              开启/关闭登录自启(autostart.bat off = 关闭)
+├─ PCMonitor.spec             PyInstaller 打包配置(自己打包时用)
 ├─ LICENSE                    MIT 许可
 └─ .gitignore                 版本控制忽略规则
 ```
@@ -163,6 +164,17 @@ dist_exe/PCMonitor.exe --dry-run       安全模式(只提示不锁屏)
 - 内置的 YuNet 模型首次运行会释放到 `models/`, 可自行替换成别的模型文件。
 - 「开机自动运行」在打包版会注册 **exe 自身**（而不是 pythonw + 脚本）。
 - 打包版托盘里的「设置…」会用 `PCMonitor.exe --settings` 再起一个进程打开设置面板。
+
+### 自己打包(可选)
+
+仓库自带 `PCMonitor.spec`, 在项目根目录执行:
+
+```powershell
+pip install pyinstaller
+pyinstaller PCMonitor.spec
+```
+
+产物为 `dist/PCMonitor.exe`(单文件、窗口模式, 已内置 YuNet 模型)。
 
 
 ## 命令行

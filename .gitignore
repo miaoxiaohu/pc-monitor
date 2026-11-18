@@ -15,7 +15,6 @@ build/
 dist/
 dist_exe/
 build_exe/
-*.spec
 
 # 可执行文件与压缩包
 *.exe
