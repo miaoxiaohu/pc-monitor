@@ -1,0 +1,6 @@
+# PC Monitor 运行依赖
+# 若不需要 OpenCV 的 GUI 窗口（本项目只用 DNN 推理），可换成 opencv-python-headless
+opencv-python>=4.8
+numpy>=1.24
+pillow>=10.0
+pystray>=0.19

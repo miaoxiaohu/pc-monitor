@@ -1,0 +1,10 @@
+# 统一换行: Python/Markdown 用 LF, 批处理用 CRLF
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.bat text eol=crlf
+*.onnx binary
+*.ico binary
+*.png binary
+*.jpg binary
