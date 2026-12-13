@@ -77,11 +77,31 @@ class _MONITORINFO(ctypes.Structure):
     ]
 
 
+_DPI_AWARE_DONE = False
+
+
+def _ensure_dpi_aware():
+    """启用 Per-Monitor DPI 感知, 避免高分屏/多屏不同缩放下截屏错位或模糊。"""
+    global _DPI_AWARE_DONE
+    if _DPI_AWARE_DONE:
+        return
+    _DPI_AWARE_DONE = True
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 def _init_gdi():
     """声明 GDI/User32 函数的 argtypes/restype。
 
     64 位下不声明会把句柄按 32 位 int 转换而随机溢出, 必须写全。
     """
+    _ensure_dpi_aware()
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
 
@@ -233,11 +253,11 @@ def capture_desktop():
 
 
 def compose(desktop, cam=None, reason=REASON_MANUAL, stamp=None):
-    """把摄像头画面叠加到桌面截图右下角, 并在底部加一条信息栏。"""
+    """把摄像头画面叠加到桌面截图右下角, 并在顶部加一条信息栏。"""
     import numpy as np
     import cv2
 
-    img = desktop
+    img = desktop.copy()
     if cam is not None and getattr(cam, "size", 0):
         ch, cw = cam.shape[:2]
         target_w = min(360, cw)
@@ -248,10 +268,12 @@ def compose(desktop, cam=None, reason=REASON_MANUAL, stamp=None):
         ih = min(ih, img.shape[0])
         iw = min(iw, img.shape[1])
         margin = 16
-        y0 = img.shape[0] - ih - margin
-        x0 = img.shape[1] - iw - margin
+        y0 = max(0, img.shape[0] - ih - margin)
+        x0 = max(0, img.shape[1] - iw - margin)
         img[y0:y0 + ih, x0:x0 + iw] = cam_small[:ih, :iw]
-        cv2.rectangle(img, (x0 - 2, y0 - 2), (x0 + iw + 1, y0 + ih + 1), (0, 255, 0), 2)
+        cv2.rectangle(img, (max(0, x0 - 2), max(0, y0 - 2)),
+                      (min(img.shape[1] - 1, x0 + iw + 1), min(img.shape[0] - 1, y0 + ih + 1)),
+                      (0, 255, 0), 2)
         cv2.putText(img, "CAM", (x0 + 4, y0 + 18), cv2.FONT_HERSHEY_SIMPLEX,
                     0.5, (0, 255, 0), 1, cv2.LINE_AA)
 
@@ -276,6 +298,7 @@ class ScreenshotManager(object):
         self.get_camera_frame = get_camera_frame
         self.enabled = bool(self.cfg.get("screenshot_enabled", False))
         self.lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = None
         self.saved_count = 0
@@ -315,7 +338,11 @@ class ScreenshotManager(object):
             enabled = self.enabled
         if not enabled and not force:
             return None
-        if not self._reason_enabled(reason):
+        if reason == REASON_FACE and not bool(cfg.get("screenshot_on_face", True)):
+            return None
+        if reason == REASON_NOFACE and not bool(cfg.get("screenshot_on_noface", True)):
+            return None
+        if reason == REASON_LOCK and not bool(cfg.get("screenshot_on_lock", True)):
             return None
 
         import cv2
@@ -328,7 +355,7 @@ class ScreenshotManager(object):
             return None
 
         cam = None
-        if self.cfg.get("screenshot_camera_overlay", True) and self.get_camera_frame:
+        if cfg.get("screenshot_camera_overlay", True) and self.get_camera_frame:
             try:
                 cam = self.get_camera_frame()
             except Exception as exc:
@@ -338,7 +365,8 @@ class ScreenshotManager(object):
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         img = compose(desktop, cam, reason, stamp)
 
-        directory = self.get_dir()
+        rel = str(cfg.get("screenshot_dir", "shots") or "shots")
+        directory = os.path.normpath(rel if os.path.isabs(rel) else os.path.join(self.base_dir, rel))
         try:
             os.makedirs(directory, exist_ok=True)
         except Exception as exc:
@@ -346,37 +374,48 @@ class ScreenshotManager(object):
             logging.warning("截图: %s", self.last_error)
             return None
 
-        fmt = str(self.cfg.get("screenshot_format", "jpg") or "jpg").lower()
+        fmt = str(cfg.get("screenshot_format", "jpg") or "jpg").lower()
         if fmt not in ("jpg", "jpeg", "png"):
             fmt = "jpg"
         ext = "png" if fmt == "png" else "jpg"
-        fname = "%s_%s.%s" % (time.strftime("%Y%m%d_%H%M%S"), reason, ext)
-        path = os.path.join(directory, fname)
+        base_name = "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), reason)
 
-        try:
-            if ext == "png":
-                ok = cv2.imwrite(path, img)
-            else:
-                ok = cv2.imwrite(path, img, [int(cv2.IMWRITE_JPEG_QUALITY),
-                                            int(self.cfg.get("screenshot_quality", 92))])
-        except Exception as exc:
-            ok = False
-            self.last_error = "保存失败: %s" % exc
-        if not ok:
-            self.last_error = self.last_error or "保存失败"
-            logging.warning("截图: 保存失败: %s", path)
-            return None
+        with self._io_lock:
+            path = os.path.join(directory, "%s.%s" % (base_name, ext))
+            seq = 1
+            while os.path.exists(path):
+                path = os.path.join(directory, "%s_%02d.%s" % (base_name, seq, ext))
+                seq += 1
 
-        self.last_path = path
-        self.last_error = ""
-        self.last_reason = reason
-        self.saved_count += 1
-        logging.info("截图已保存(%s): %s", REASON_TEXT.get(reason, reason), path)
-        try:
-            self.cleanup()
-        except Exception as exc:
-            logging.warning("截图: 清理旧图失败: %s", exc)
-        return path
+            try:
+                if ext == "png":
+                    ok, buf = cv2.imencode(".png", img)
+                else:
+                    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY),
+                                                         int(cfg.get("screenshot_quality", 92))])
+                if ok:
+                    with open(path, "wb") as f:
+                        f.write(buf.tobytes())
+            except Exception as exc:
+                ok = False
+                self.last_error = "保存失败: %s" % exc
+            if not ok:
+                self.last_error = self.last_error or "保存失败"
+                logging.warning("截图: 保存失败: %s", path)
+                return None
+
+            self.last_path = path
+            self.last_error = ""
+            self.last_reason = reason
+            self.saved_count += 1
+            with self.lock:
+                self._count_cache = (0.0, None)
+            logging.info("截图已保存(%s): %s", REASON_TEXT.get(reason, reason), path)
+            try:
+                self.cleanup()
+            except Exception as exc:
+                logging.warning("截图: 清理旧图失败: %s", exc)
+            return path
 
     # ---------------------------------------------------------------- 清理
     def cleanup(self):
@@ -452,6 +491,7 @@ class ScreenshotManager(object):
 
     def _timer_loop(self):
         next_at = 0.0
+        last_interval = 0.0
         while not self.stop_event.is_set():
             # 每秒醒一次, 便于响应配置热更新与退出
             if self.stop_event.wait(1.0):
@@ -462,10 +502,12 @@ class ScreenshotManager(object):
                 interval = 0.0
             if interval <= 0 or not self.enabled:
                 next_at = 0.0
+                last_interval = 0.0
                 continue
             now = time.time()
-            if not next_at:
-                next_at = now + interval      # 启动后先等满一个间隔
+            if not next_at or interval != last_interval:
+                next_at = now + interval      # 启动或修改间隔后按新间隔重算
+                last_interval = interval
                 continue
             if now >= next_at:
                 try:

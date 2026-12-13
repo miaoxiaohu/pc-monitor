@@ -46,6 +46,12 @@ def make_face():
 
 def run_case(name, img, expect_lock, cfg_over):
     cfg = dict(pm.DEFAULT_CONFIG)
+    cfg.update({
+        "require_idle": False,
+        "exempt_fullscreen": False,
+        "exempt_processes": [],
+        "lock_warning_overlay": False,
+    })
     cfg.update(cfg_over)
     cfg["dry_run_lock"] = True   # 测试绝不真的锁屏
     mon = pm.FaceMonitor(cfg)

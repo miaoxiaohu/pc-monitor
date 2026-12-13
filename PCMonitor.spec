@@ -13,7 +13,14 @@ BASE = os.path.abspath(os.getcwd())
 
 datas = [(os.path.join('models', 'face_detection_yunet_2023mar.onnx'), 'models')]
 binaries = []
-hiddenimports = ['settings_ui', 'screenshot']
+hiddenimports = ['settings_ui', 'screenshot', 'icon_gen', 'overlay']
+excludes = [
+    'matplotlib', 'scipy', 'pandas', 'pytest', 'unittest',
+    'pydoc', 'doctest', 'IPython', 'jupyter', 'notebook',
+]
+icon_file = os.path.join('assets', 'icon_face.ico')
+exe_icon = icon_file if os.path.isfile(icon_file) else None
+onedir_mode = os.environ.get('PCMONITOR_ONEDIR', '').strip().lower() in ('1', 'true', 'yes')
 
 for pkg in ('cv2', 'pystray'):
     tmp = collect_all(pkg)
@@ -30,29 +37,55 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=excludes,
     noarchive=False,
     optimize=0,
 )
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name='PCMonitor',
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
+if onedir_mode:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name='PCMonitor',
+        icon=exe_icon,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        console=False,
+        disable_windowed_traceback=False,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=True,
+        upx_exclude=[],
+        name='PCMonitor',
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name='PCMonitor',
+        icon=exe_icon,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )

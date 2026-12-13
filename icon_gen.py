@@ -58,15 +58,26 @@ def _draw_icon(size, rgb):
 
 
 def build_icons(out_dir):
-    os.makedirs(out_dir, exist_ok=True)
     icons = {}
+    can_write = True
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        can_write = False
     for name, rgb in COLORS.items():
         base = _draw_icon(256, rgb)
         icons[name] = base
-        path = os.path.join(out_dir, "icon_%s.png" % name)
-        base.save(path)
-        base.save(os.path.join(out_dir, "icon_%s.ico" % name),
-                  sizes=[(x, x) for x in SIZES])
+        if not can_write:
+            continue
+        png_path = os.path.join(out_dir, "icon_%s.png" % name)
+        ico_path = os.path.join(out_dir, "icon_%s.ico" % name)
+        try:
+            if not os.path.isfile(png_path):
+                base.save(png_path)
+            if not os.path.isfile(ico_path):
+                base.save(ico_path, sizes=[(x, x) for x in SIZES])
+        except OSError:
+            can_write = False
     return icons
 
 

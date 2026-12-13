@@ -25,6 +25,8 @@ import ctypes
 import ctypes.wintypes
 import socket
 import struct
+import hmac
+import secrets
 import logging
 import logging.handlers
 import threading
@@ -48,6 +50,7 @@ else:
     RES_DIR = BASE_DIR
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
+IPC_TOKEN_PATH = os.path.join(LOG_DIR, ".ipc_token")
 ICON_DIR = os.path.join(BASE_DIR, "assets")
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 
@@ -63,12 +66,23 @@ DEFAULT_CONFIG = {
     "detect_interval_ms": 150,        # 检测间隔(毫秒)
     "require_eyes_visible": True,     # 需要看到眼睛(正脸)才算人在
     "eye_dist_ratio_min": 0.25,       # 两眼间距/人脸宽度低于此值视为侧脸/低头
+    "min_face_width_ratio": 0.06,     # 最小人脸宽度占比(过滤远处路人, 0=关闭)
+    "face_confirm_frames": 2,         # 连续检测到人脸的确认帧数(防单帧误检清零倒计时)
+    "noface_confirm_seconds": 1.5,    # 有人->无人防抖缓冲秒数(防低头/喝水刷屏通知)
+    "detect_max_width": 480,          # 推理前最大宽度(高分辨率降采样降 CPU)
     "min_brightness": 12.0,           # 低于该亮度视为环境太暗, 不锁屏
     "black_threshold": 2.0,           # 低于该亮度视为摄像头无信号
     "black_seconds": 5.0,             # 无信号持续多久后提示
     "startup_grace_seconds": 8.0,     # 启动后宽限期
-    "require_idle": False,            # 是否要求键盘鼠标也静止
-    "idle_seconds": 60.0,
+    "require_idle": True,             # 键鼠活跃免锁(最近 idle_seconds 秒有操作不锁)
+    "idle_seconds": 5.0,              # 键鼠静止多少秒后才允许锁屏
+    "exempt_fullscreen": True,        # 全屏视频/游戏/PPT演示自动免锁
+    "exempt_processes": [             # 会议软件等白名单进程(运行时自动免锁)
+        "Zoom.exe", "Teams.exe", "ms-teams.exe",
+        "wemeetapp.exe", "DingTalk.exe", "Feishu.exe", "Lark.exe",
+    ],
+    "lock_warning_overlay": True,     # 锁屏前弹出顶部轻量浮层预警
+    "lock_warning_seconds": 3.0,      # 锁屏前几秒弹出浮层
     "notify_on_lock": True,
     "dry_run_lock": False,          # True = 只记录不真的锁屏(调试用)
     "lock_cooldown_seconds": 60.0,  # 锁定后的冷却时间, 避免反复触发
@@ -92,6 +106,7 @@ STATE_NO_FACE = "noface"       # 画面正常但没有人
 STATE_NO_SIGNAL = "nosignal"   # 摄像头无信号 / 全黑
 STATE_DARK = "dark"            # 环境太暗, 无法可靠判断
 STATE_PAUSED = "paused"        # 已暂停监控
+STATE_EXEMPT = "exempt"        # 全屏/演示/会议自动免锁
 STATE_LOCKED = "locked"        # 刚执行了锁屏
 STATE_STOPPED = "stopped"      # 未在运行
 
@@ -101,6 +116,7 @@ STATE_TEXT = {
     STATE_NO_SIGNAL: "摄像头无信号",
     STATE_DARK: "环境过暗",
     STATE_PAUSED: "监控已暂停",
+    STATE_EXEMPT: "全屏/会议免锁",
     STATE_LOCKED: "已锁定系统",
     STATE_STOPPED: "监控未运行",
 }
@@ -111,6 +127,7 @@ STATE_ICON = {
     STATE_NO_SIGNAL: "nosignal",
     STATE_DARK: "dark",
     STATE_PAUSED: "paused",
+    STATE_EXEMPT: "paused",
     STATE_LOCKED: "locked",
     STATE_STOPPED: "face",
 }
@@ -194,6 +211,101 @@ def lock_workstation():
         return False
 
 
+def is_workstation_locked():
+    """检测当前 Windows 会话是否已处于锁屏状态。"""
+    try:
+        DESKTOP_SWITCHDESKTOP = 0x0100
+        hdesk = ctypes.windll.user32.OpenInputDesktop(0, False, DESKTOP_SWITCHDESKTOP)
+        if not hdesk:
+            return True
+        ctypes.windll.user32.CloseDesktop(hdesk)
+        return False
+    except Exception:
+        return False
+
+
+def is_fullscreen_or_presentation():
+    """检测当前是否处于全屏应用/游戏/PPT 演示状态(SHQueryUserNotificationState)。"""
+    try:
+        state = ctypes.c_int(0)
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+        # QUNS_BUSY=2, QUNS_RUNNING_D3D_FULL_SCREEN=3, QUNS_PRESENTATION_MODE=4
+        return hr == 0 and state.value in (2, 3, 4)
+    except Exception:
+        return False
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.wintypes.DWORD),
+        ("cntUsage", ctypes.wintypes.DWORD),
+        ("th32ProcessID", ctypes.wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.wintypes.DWORD),
+        ("cntThreads", ctypes.wintypes.DWORD),
+        ("th32ParentProcessID", ctypes.wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.wintypes.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def has_exempt_process(target_names):
+    """零依赖枚举 Windows 进程列表, 判断白名单进程是否正在运行。"""
+    if not target_names:
+        return False
+    targets = {str(n).strip().lower() for n in target_names if str(n).strip()}
+    if not targets:
+        return False
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.wintypes.HANDLE
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return False
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            return False
+        while True:
+            if pe.szExeFile.lower() in targets:
+                return True
+            if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            kernel32.CloseHandle(snap)
+        except Exception:
+            pass
+
+
+def _create_face_detector(cv2, model_path, size, score, nms):
+    """加载 YuNet 模型: 优先用内存 buffer 加载, 彻底兼容 Windows 中文路径。"""
+    try:
+        with open(model_path, "rb") as f:
+            buf = f.read()
+        return cv2.FaceDetectorYN.create("onnx", buf, b"", size, score, nms, 5000)
+    except Exception:
+        return cv2.FaceDetectorYN.create(model_path, "", size, score, nms, 5000)
+
+
+def _imwrite_unicode(path, img, params=None):
+    """兼容 Windows 中文路径的图片保存。"""
+    import cv2
+    ext = os.path.splitext(path)[1] or ".jpg"
+    ok, buf = cv2.imencode(ext, img, params or [])
+    if not ok:
+        return False
+    with open(path, "wb") as f:
+        f.write(buf.tobytes())
+    return True
+
+
 def idle_seconds():
     """键盘/鼠标空闲时间(秒), 失败返回 0。"""
     class LASTINPUTINFO(ctypes.Structure):
@@ -202,7 +314,8 @@ def idle_seconds():
     lii = LASTINPUTINFO()
     lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
-        return (ctypes.windll.kernel32.GetTickCount() - lii.dwTime) / 1000.0
+        tick = ctypes.windll.kernel32.GetTickCount()
+        return ((tick - lii.dwTime) & 0xFFFFFFFF) / 1000.0
     return 0.0
 
 
@@ -219,7 +332,7 @@ AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 def autostart_command():
     if IS_FROZEN:
         return '"%s"' % sys.executable
-    return '"%s" "%s"' % (pythonw_path(), os.path.abspath(sys.argv[0]))
+    return '"%s" "%s"' % (pythonw_path(), os.path.abspath(__file__))
 
 
 def is_autostart_enabled():
@@ -256,6 +369,7 @@ class FaceMonitor(object):
         self.cfg = cfg
         self.lock = threading.Lock()
         self.state = STATE_STOPPED
+        self.start_ts = time.time()
         self.last_face_ts = time.time()   # 从启动开始计时, 否则从未见到人脸时永不锁定
         self.black_since = 0.0
         self.paused_until = 0.0
@@ -275,6 +389,55 @@ class FaceMonitor(object):
         self.last_frame = None
         self.last_brightness = 0.0
         self.screenshot = None   # ScreenshotManager, 由主程序注入
+        self._overlay_proc = None
+        self._exempt_cache = (0.0, False)
+
+    def _is_exempt(self, now):
+        """判断是否处于全屏/演示/白名单会议软件免锁状态(带 2 秒缓存)。"""
+        ts, cached = self._exempt_cache
+        if now - ts < 2.0:
+            return cached
+        exempt = False
+        if self.cfg.get("exempt_fullscreen", True) and is_fullscreen_or_presentation():
+            exempt = True
+        elif has_exempt_process(self.cfg.get("exempt_processes")):
+            exempt = True
+        self._exempt_cache = (now, exempt)
+        return exempt
+
+    def _show_overlay(self, remain_sec):
+        """在锁屏前最后几秒弹出顶部轻量倒计时浮层(独立进程, 不抢焦点)。"""
+        if not self.cfg.get("lock_warning_overlay", True):
+            return
+        if self._overlay_proc is not None and self._overlay_proc.poll() is None:
+            return
+        import subprocess
+        sec_str = "%.1f" % max(1.0, remain_sec)
+        if IS_FROZEN:
+            cmd = [sys.executable, "--overlay", sec_str]
+        else:
+            script = os.path.join(BASE_DIR, "overlay.py")
+            if not os.path.isfile(script):
+                return
+            cmd = [pythonw_path(), script, sec_str]
+        if self.dry_run:
+            cmd.append("--dry-run")
+        try:
+            self._overlay_proc = subprocess.Popen(
+                cmd, cwd=BASE_DIR,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+        except Exception as exc:
+            logging.debug("启动锁屏预警浮层失败: %s", exc)
+
+    def _close_overlay(self):
+        proc = self._overlay_proc
+        self._overlay_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
     def update_config(self, cfg):
         """请求在检测线程里应用新配置(线程安全)。"""
@@ -367,6 +530,14 @@ class FaceMonitor(object):
             self.last_face_ts = time.time()
         logging.info("恢复监控")
 
+    def mark_locked(self):
+        """手动锁屏后同步状态, 避免后台线程重复触发锁屏与截图。"""
+        now = time.time()
+        with self.lock:
+            self.last_face_ts = now
+            self.last_lock_ts = now
+            self.state = STATE_LOCKED
+
     def _eyes_visible(self, det_row):
         """检查该人脸的关键点是否表明眼睛可见(正脸朝向摄像头)。
 
@@ -397,31 +568,71 @@ class FaceMonitor(object):
             return False
         return True
 
-    def _has_visible_face(self, det):
-        """检测结果中是否存在至少一张"眼睛可见"的正脸。
+    def _has_visible_face(self, det, frame_w=0):
+        """检测结果中是否存在至少一张满足最小尺寸且"眼睛可见"的正脸。
 
-        require_eyes_visible=False 时退化为只要有任意人脸框即可。
+        require_eyes_visible=False 时仅检查最小人脸尺寸(若配置)。
         """
         if det is None or len(det) == 0:
             return False
-        if not self.cfg.get("require_eyes_visible", True):
-            return True
+        min_ratio = float(self.cfg.get("min_face_width_ratio", 0.06) or 0.0)
+        require_eyes = bool(self.cfg.get("require_eyes_visible", True))
         for row in det:
             try:
-                if self._eyes_visible(row):
+                fw = float(row[2])
+                if frame_w > 0 and min_ratio > 0.0 and (fw / float(frame_w)) < min_ratio:
+                    continue
+                if not require_eyes or self._eyes_visible(row):
                     return True
             except Exception:
                 continue
         return False
+
+    @staticmethod
+    def _enhance_clahe(cv2, bgr):
+        """对亮度通道做 CLAHE 局部对比度增强, 改善暗光与强逆光人脸召回。"""
+        ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+        y, cr, cb = cv2.split(ycrcb)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        y = clahe.apply(y)
+        return cv2.cvtColor(cv2.merge((y, cr, cb)), cv2.COLOR_YCrCb2BGR)
+
+    def _detect_frame(self, cv2, detector, frame, brightness, try_clahe_fallback=False):
+        """降采样 + 自适应 CLAHE 增强后执行人脸检测, 返回 (det, has_valid_face)。"""
+        h, w = frame.shape[:2]
+        max_w = int(self.cfg.get("detect_max_width", 480) or 0)
+        if max_w > 0 and w > max_w:
+            scale = max_w / float(w)
+            dw, dh = max_w, max(1, int(h * scale))
+            work = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
+        else:
+            work = frame
+            dw, dh = w, h
+
+        detector.setInputSize((dw, dh))
+        if brightness < 60.0:
+            enhanced = self._enhance_clahe(cv2, work)
+            _, det = detector.detect(enhanced)
+            return det, self._has_visible_face(det, frame_w=dw)
+
+        _, det = detector.detect(work)
+        if self._has_visible_face(det, frame_w=dw):
+            return det, True
+        if try_clahe_fallback:
+            enhanced = self._enhance_clahe(cv2, work)
+            _, det2 = detector.detect(enhanced)
+            if self._has_visible_face(det2, frame_w=dw):
+                return det2, True
+        return det, False
 
     def _load_detector(self):
         import cv2
         model = resolve_model_path(self.cfg["model_file"])
         if not os.path.isfile(model):
             raise RuntimeError("缺少人脸检测模型: %s" % model)
-        return cv2.FaceDetectorYN.create(
-            model, "", (self.cfg["frame_width"], self.cfg["frame_height"]),
-            self.cfg["detect_score"], self.cfg["nms_threshold"], 5000,
+        return _create_face_detector(
+            cv2, model, (self.cfg["frame_width"], self.cfg["frame_height"]),
+            self.cfg["detect_score"], self.cfg["nms_threshold"],
         )
 
     def _open_camera(self, cv2):
@@ -451,20 +662,15 @@ class FaceMonitor(object):
                 self.last_error = str(exc)
             return
 
-        try:
-            self.cap = self._open_camera(cv2)
-            cap = self.cap
-        except Exception as exc:
-            logging.error("%s", exc)
-            with self.lock:
-                self.state = STATE_NO_SIGNAL
-                self.last_error = str(exc)
-            return
-
+        cap = None
         last_detect = 0.0
         has_face = False
+        face_streak = 0
+        noface_since = 0.0
+        prev_loop_ts = time.time()
         with self.lock:
-            self.last_face_ts = time.time()
+            self.start_ts = prev_loop_ts
+            self.last_face_ts = prev_loop_ts
         frame = None
         try:
             while not self.stop_event.is_set():
@@ -474,13 +680,55 @@ class FaceMonitor(object):
                 if pending:
                     self._apply_config(pending)
                     cap = self.cap
+
+                # 系统已处于锁屏状态时主动释放摄像头(熄灭指示灯、不与 Windows Hello 冲突)
+                if not self.dry_run and is_workstation_locked():
+                    self._close_overlay()
+                    if cap is not None:
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        cap = None
+                        self.cap = None
+                        logging.info("系统已锁屏, 暂时释放摄像头")
+                    now_locked = time.time()
+                    with self.lock:
+                        self.state = STATE_LOCKED
+                        self.last_face_ts = now_locked
+                        self.last_frame = None
+                    has_face = False
+                    face_streak = 0
+                    noface_since = 0.0
+                    self.black_since = 0.0
+                    self.stop_event.wait(1.0)
+                    prev_loop_ts = time.time()
+                    continue
+
+                if cap is None:
+                    try:
+                        cap = self._open_camera(cv2)
+                        self.cap = cap
+                        with self.lock:
+                            self.last_error = ""
+                    except Exception as exc:
+                        logging.error("%s", exc)
+                        with self.lock:
+                            self.state = STATE_NO_SIGNAL
+                            self.last_error = str(exc)
+                            self.last_face_ts = time.time()
+                        self.stop_event.wait(3.0)
+                        prev_loop_ts = time.time()
+                        continue
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    time.sleep(0.2)
+                    self.stop_event.wait(0.2)
                     try:
                         cap.release()
                     except Exception:
                         pass
+                    cap = None
+                    self.cap = None
                     try:
                         cap = self._open_camera(cv2)
                         self.cap = cap
@@ -489,10 +737,21 @@ class FaceMonitor(object):
                         with self.lock:
                             self.state = STATE_NO_SIGNAL
                             self.last_error = str(exc)
-                        time.sleep(3)
+                            self.last_face_ts = time.time()
+                        self.stop_event.wait(3.0)
+                        prev_loop_ts = time.time()
                     continue
 
                 now = time.time()
+                # 检测休眠/睡眠唤醒或系统时间跳变, 重置计时避免唤醒瞬间误锁
+                if now - prev_loop_ts > 5.0 or now < prev_loop_ts - 5.0:
+                    logging.info("检测到时间跳变(%.1fs, 可能刚休眠唤醒), 重置离开计时", now - prev_loop_ts)
+                    with self.lock:
+                        self.last_face_ts = now
+                    face_streak = 0
+                    noface_since = 0.0
+                    self.black_since = 0.0
+                prev_loop_ts = now
                 self.frame_count += 1
                 with self.lock:
                     self.last_frame = frame
@@ -513,7 +772,10 @@ class FaceMonitor(object):
                         with self.lock:
                             self.state = STATE_NO_SIGNAL
                             self.last_error = "画面全黑, 摄像头可能被遮挡或未授权"
+                            self.last_face_ts = now  # 冻结倒计时, 恢复后不瞬间锁屏
                         has_face = False
+                        face_streak = 0
+                        noface_since = 0.0
                     time.sleep(0.1)
                     continue
                 else:
@@ -522,30 +784,60 @@ class FaceMonitor(object):
                 # 定时检测, 控制开销
                 if (now - last_detect) * 1000.0 >= self.cfg["detect_interval_ms"]:
                     last_detect = now
-                    detect_frame = frame
-                    if brightness < 40:  # 偏暗时提亮一点再检测, 提高召回
-                        detect_frame = cv2.convertScaleAbs(frame, alpha=1.6, beta=20)
-                    h, w = detect_frame.shape[:2]
-                    self.detector.setInputSize((w, h))
-                    _, det = self.detector.detect(detect_frame)
-                    has_face = self._has_visible_face(det)
-                    if has_face:
+                    _, raw_face = self._detect_frame(
+                        cv2, self.detector, frame, brightness, try_clahe_fallback=has_face
+                    )
+                    if raw_face:
                         self.face_count += 1
+                        face_streak += 1
+                        noface_since = 0.0
+                        confirm = max(1, int(self.cfg.get("face_confirm_frames", 2) or 1))
+                        if has_face or face_streak >= confirm:
+                            has_face = True
+                    else:
+                        face_streak = 0
+                        if has_face:
+                            if not noface_since:
+                                noface_since = now
+                            debounce = max(0.0, float(self.cfg.get("noface_confirm_seconds", 1.5) or 0.0))
+                            if now - noface_since >= debounce:
+                                has_face = False
+                                with self.lock:
+                                    self.last_face_ts = noface_since
+                                noface_since = 0.0
 
                 # ---- 状态机 ----
                 with self.lock:
                     paused = self.paused_until > now
+                    if paused:
+                        self.state = STATE_PAUSED
+                        self.last_face_ts = now  # 暂停期间冻结倒计时, 到期后重新计时
                 if paused:
-                    self.set_state(STATE_PAUSED)
+                    self._close_overlay()
+                    face_streak = 0
+                    noface_since = 0.0
                     time.sleep(0.2)
                     continue
 
+                if self._is_exempt(now):
+                    self._close_overlay()
+                    with self.lock:
+                        self.state = STATE_EXEMPT
+                        self.last_face_ts = now
+                    face_streak = 0
+                    noface_since = 0.0
+                    time.sleep(0.3)
+                    continue
+
                 if has_face:
+                    self._close_overlay()
                     with self.lock:
                         prev_state = self.state
                         if prev_state != STATE_FACE:
                             logging.info("状态: 检测到有人")
-                        self.last_face_ts = now
+                        # 仅在真正看到脸(非丢失防抖期内)时刷新最后见人时间
+                        if not noface_since:
+                            self.last_face_ts = now
                         self.state = STATE_FACE
                     if prev_state != STATE_FACE:
                         self._shot(REASON_FACE)
@@ -553,34 +845,70 @@ class FaceMonitor(object):
 
                 # 没有检测到人
                 if brightness < self.cfg["min_brightness"]:
-                    self.set_state(STATE_DARK)
+                    self._close_overlay()
+                    with self.lock:
+                        self.state = STATE_DARK
+                        self.last_face_ts = now  # 冻结倒计时, 恢复明亮后不瞬间锁屏
+                    face_streak = 0
+                    noface_since = 0.0
                     time.sleep(0.2)
                     continue
 
+                locked_still = False
+                in_cooldown = False
                 with self.lock:
                     prev_state = self.state
                     if self.state == STATE_LOCKED:
-                        if now - self.last_lock_ts < self.cfg.get("lock_cooldown_seconds", 60.0):
-                            time.sleep(0.2)
-                            continue
-                        logging.info("状态: 未检测到人")
-                    elif self.state != STATE_NO_FACE:
-                        logging.info("状态: 未检测到人")
-                    self.state = STATE_NO_FACE
+                        if not self.dry_run and is_workstation_locked():
+                            # 系统仍处于锁屏界面, 保持已锁状态, 避免反复触发锁屏与截图
+                            self.last_face_ts = now
+                            locked_still = True
+                        elif now - self.last_lock_ts < self.cfg.get("lock_cooldown_seconds", 60.0):
+                            in_cooldown = True
+                        else:
+                            logging.info("状态: 未检测到人")
+                            self.state = STATE_NO_FACE
+                    else:
+                        if self.state != STATE_NO_FACE:
+                            logging.info("状态: 未检测到人")
+                        self.state = STATE_NO_FACE
+                if locked_still:
+                    time.sleep(0.5)
+                    continue
+                if in_cooldown:
+                    time.sleep(0.2)
+                    continue
                 if prev_state != STATE_NO_FACE and prev_state != STATE_LOCKED:
                     self._shot(REASON_NOFACE)
 
-                elapsed = now - (self.last_face_ts or now)
-                if elapsed < self.cfg["startup_grace_seconds"]:
+                if now - self.start_ts < self.cfg["startup_grace_seconds"]:
                     time.sleep(0.2)
                     continue
 
+                elapsed = now - (self.last_face_ts or now)
+
                 if self.cfg["require_idle"] and idle_seconds() < self.cfg["idle_seconds"]:
+                    self._close_overlay()
                     time.sleep(0.2)
                     continue
+
+                remain = self.cfg["lock_after_seconds"] - elapsed
+                warn_sec = float(self.cfg.get("lock_warning_seconds", 3.0) or 0.0)
+                if 0 < remain <= warn_sec and (
+                        now - self.last_lock_ts >= self.cfg.get("lock_cooldown_seconds", 60.0)):
+                    self._show_overlay(remain)
 
                 if elapsed >= self.cfg["lock_after_seconds"] and (
                         now - self.last_lock_ts >= self.cfg.get("lock_cooldown_seconds", 60.0)):
+                    self._close_overlay()
+                    if not self.dry_run and is_workstation_locked():
+                        # 用户已手动锁屏(如 Win+L), 直接同步为已锁状态, 不重复截黑图/锁屏
+                        with self.lock:
+                            self.last_face_ts = now
+                            self.last_lock_ts = now
+                            self.state = STATE_LOCKED
+                        time.sleep(0.5)
+                        continue
                     # 先截图再锁屏: 锁屏后桌面被安全界面接管, 就截不到桌面了
                     self._shot(REASON_LOCK)
                     if self.dry_run:
@@ -600,6 +928,7 @@ class FaceMonitor(object):
                         self.state = STATE_LOCKED
                     time.sleep(2.0)
         finally:
+            self._close_overlay()
             try:
                 if self.cap is not None:
                     self.cap.release()
@@ -625,6 +954,15 @@ class TrayApp(object):
             menu=self._build_menu(),
         )
         self._last_state = None
+        self._last_title = ""
+        self._cfg_mtime = self._read_cfg_mtime()
+
+    @staticmethod
+    def _read_cfg_mtime():
+        try:
+            return os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            return None
 
     def _status_text(self):
         snap = self.monitor.snapshot()
@@ -646,17 +984,19 @@ class TrayApp(object):
     def _build_menu(self):
         Item = self.pystray.MenuItem
         return self.pystray.Menu(
-            Item(self._status_text(), None, enabled=False),
+            Item(lambda item: self._status_text(), None, enabled=False),
             self.pystray.Menu.SEPARATOR,
             Item("立即锁定屏幕", self._on_lock_now),
             Item("摄像头自检（保存快照）", self._on_selftest),
             Item("立即截图", self._on_screenshot),
             Item("打开截图目录", self._on_open_shots),
-            Item("设置…", self._on_settings),
+            Item("设置…", self._on_settings, default=True),
             Item("安全模式（不真的锁屏）", self._on_toggle_dry_run,
                  checked=lambda item: self.monitor.dry_run),
-            Item("暂停监控 10 分钟", self._on_pause),
-            Item("恢复监控", self._on_resume),
+            Item("暂停监控 10 分钟", self._on_pause,
+                 enabled=lambda item: self.monitor.snapshot()["state"] != STATE_PAUSED),
+            Item("恢复监控", self._on_resume,
+                 enabled=lambda item: self.monitor.snapshot()["state"] == STATE_PAUSED),
             self.pystray.Menu.SEPARATOR,
             Item("开机自动运行", self._on_toggle_autostart, checked=lambda item: is_autostart_enabled()),
             Item("打开日志目录", self._on_open_logs),
@@ -667,7 +1007,8 @@ class TrayApp(object):
 
     def _on_lock_now(self, icon=None, item=None):
         logging.info("菜单触发: 立即锁定")
-        lock_workstation()
+        if lock_workstation():
+            self.monitor.mark_locked()
 
     def _on_selftest(self, icon=None, item=None):
         threading.Thread(target=self._run_selftest, name="selftest", daemon=True).start()
@@ -683,9 +1024,16 @@ class TrayApp(object):
 
     def _on_toggle_dry_run(self, icon=None, item=None):
         self.monitor.dry_run = not self.monitor.dry_run
+        self.cfg["dry_run_lock"] = self.monitor.dry_run
         logging.info("安全模式: %s", "开启" if self.monitor.dry_run else "关闭")
-        self._notify("安全模式已%s, 仅提示不锁屏"
-                     % ("开启" if self.monitor.dry_run else "关闭"))
+        if self.monitor.dry_run:
+            self._notify("安全模式已开启（仅提示不锁屏）")
+        else:
+            self._notify("安全模式已关闭（将正常自动锁屏）")
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
 
     def _on_screenshot(self, icon=None, item=None):
         """手动截一张(多显示器 + 摄像头叠加), 后台线程执行避免卡住菜单。"""
@@ -705,7 +1053,7 @@ class TrayApp(object):
         if path:
             self._notify("已保存截图: %s" % os.path.basename(path))
         else:
-            self._notify("截图失败, 请检查截图设置是否已启用")
+            self._notify(mgr.last_error or "截图失败")
 
     def _on_open_shots(self, icon=None, item=None):
         mgr = getattr(self.monitor, "screenshot", None)
@@ -739,9 +1087,17 @@ class TrayApp(object):
 
     def _on_pause(self, icon=None, item=None):
         self.monitor.pause(10)
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
 
     def _on_resume(self, icon=None, item=None):
         self.monitor.resume()
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
 
     def _on_toggle_autostart(self, icon=None, item=None):
         enable = not is_autostart_enabled()
@@ -749,7 +1105,13 @@ class TrayApp(object):
             set_autostart(enable)
         except Exception as exc:
             logging.error("设置自启失败: %s", exc)
+            self._notify("设置开机自启失败: %s" % exc)
+            return
         self._notify("开机自动运行已%s" % ("开启" if enable else "关闭"))
+        try:
+            self.icon.update_menu()
+        except Exception:
+            pass
 
     def _on_open_logs(self, icon=None, item=None):
         os.startfile(LOG_DIR)
@@ -767,6 +1129,7 @@ class TrayApp(object):
 
     def reload_config(self):
         """重新读取 config.json 并热应用到检测线程。"""
+        self._cfg_mtime = self._read_cfg_mtime()
         cfg = load_config()
         self.cfg = cfg
         self.monitor.update_config(cfg)
@@ -774,6 +1137,16 @@ class TrayApp(object):
             self.icon.update_menu()
         except Exception:
             pass
+
+    def check_config_reload(self):
+        """轮询 config.json 修改时间, 避免与 RELOAD IPC 重复触发。"""
+        mtime = self._read_cfg_mtime()
+        if mtime is None:
+            return
+        if self._cfg_mtime is None:
+            self._cfg_mtime = mtime
+        elif mtime != self._cfg_mtime:
+            self.reload_config()
 
     def _notify(self, message, title="PC 离开自动锁屏"):
         try:
@@ -793,23 +1166,61 @@ class TrayApp(object):
                 pass
             if state == STATE_NO_SIGNAL:
                 self._notify("摄像头无信号, 已暂停自动锁定")
-            elif state == STATE_NO_FACE:
+            elif state == STATE_NO_FACE and self.cfg.get("notify_on_lock", True):
                 self._notify("未检测到人, %.0f 秒后将自动锁定" % self.cfg["lock_after_seconds"])
-        try:
-            self.icon.update_menu()
-            self.icon.title = "PC 离开自动锁屏 - %s" % self._status_text()
-        except Exception:
-            pass
+            elif state == STATE_LOCKED and self.monitor.dry_run and self.cfg.get("notify_on_lock", True):
+                self._notify("[安全模式] 连续无人, 已触发模拟锁屏(未真正锁定)")
+        # Windows 托盘 szTip 上限 127 字符, 超长会报错; 仅文本变化时更新
+        title = "PC 离开自动锁屏 - %s" % self._status_text()
+        if len(title) > 120:
+            title = title[:117] + "..."
+        if title != self._last_title:
+            self._last_title = title
+            try:
+                self.icon.title = title
+            except Exception:
+                pass
+
+    def _on_setup(self, icon):
+        icon.visible = True
+
+        def ticker():
+            while not self.monitor.stop_event.wait(1.0):
+                try:
+                    self.refresh()
+                except Exception as exc:
+                    logging.warning("刷新托盘状态失败: %s", exc)
+                try:
+                    self.check_config_reload()
+                except Exception:
+                    pass
+
+        threading.Thread(target=ticker, name="tray-refresh", daemon=True).start()
 
     def run(self):
-        self.icon.run()
+        self.icon.run(setup=self._on_setup)
 
 
 # ---------------------------------------------------------------- 单实例 / 停止
+def _read_ipc_token():
+    try:
+        with open(IPC_TOKEN_PATH, "r", encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _build_ipc_payload(cmd):
+    tok = _read_ipc_token()
+    if tok:
+        return ("AUTH %s %s\n" % (tok, cmd.strip())).encode("ascii")
+    return (cmd.strip() + "\n").encode("ascii")
+
+
 def send_stop():
     try:
         s = socket.create_connection(("127.0.0.1", SINGLE_INSTANCE_PORT), timeout=3)
-        s.sendall(b"QUIT\n")
+        s.sendall(_build_ipc_payload("QUIT"))
         s.close()
         safe_print("已发送退出指令")
         return True
@@ -822,7 +1233,7 @@ def send_command(cmd, timeout=3):
     """向正在运行的实例发送一条命令(QUIT / RELOAD)。"""
     try:
         s = socket.create_connection(("127.0.0.1", SINGLE_INSTANCE_PORT), timeout=timeout)
-        s.sendall(cmd.encode("ascii"))
+        s.sendall(_build_ipc_payload(cmd))
         s.close()
         return True
     except OSError:
@@ -836,7 +1247,7 @@ def request_frame_from_instance(timeout=5.0):
     except OSError:
         return None
     try:
-        s.sendall(b"FRAME\n")
+        s.sendall(_build_ipc_payload("FRAME"))
         head = b""
         while len(head) < 4:
             chunk = s.recv(4 - len(head))
@@ -863,7 +1274,7 @@ def request_frame_from_instance(timeout=5.0):
 
 
 def start_instance_socket():
-    """绑定本地端口作为单实例锁, 并监听停止指令。返回 socket 或 None。"""
+    """绑定本地端口作为单实例锁, 并监听带 Token 校验的本地控制指令。返回 socket 或 None。"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
@@ -872,6 +1283,15 @@ def start_instance_socket():
         return None
     sock.listen(4)
 
+    token = secrets.token_hex(16)
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(IPC_TOKEN_PATH, "w", encoding="ascii") as f:
+            f.write(token)
+    except OSError as exc:
+        logging.warning("写入 IPC Token 失败: %s", exc)
+        token = ""
+
     def acceptor():
         while True:
             try:
@@ -879,17 +1299,26 @@ def start_instance_socket():
             except OSError:
                 return
             try:
-                data = conn.recv(128)
-                cmd = data.strip().upper()
-                if cmd.startswith(b"QUIT"):
+                conn.settimeout(3.0)
+                data = conn.recv(256)
+                line = data.decode("ascii", errors="ignore").strip()
+                if token:
+                    parts = line.split(None, 2)
+                    if len(parts) < 3 or parts[0].upper() != "AUTH" or not hmac.compare_digest(parts[1], token):
+                        logging.warning("拒绝未授权的本地 IPC 请求")
+                        continue
+                    cmd = parts[2].upper()
+                else:
+                    cmd = line.upper()
+                if cmd.startswith("QUIT"):
                     logging.info("收到外部停止指令")
                     if _APP is not None:
                         _APP._on_quit()
-                elif cmd.startswith(b"RELOAD"):
+                elif cmd.startswith("RELOAD"):
                     logging.info("收到外部重载配置指令")
                     if _APP is not None:
                         _APP.reload_config()
-                elif cmd.startswith(b"FRAME"):
+                elif cmd.startswith("FRAME"):
                     frame = _APP.monitor.get_last_frame() if _APP is not None else None
                     if frame is None:
                         conn.sendall(struct.pack(">I", 0))
@@ -897,8 +1326,8 @@ def start_instance_socket():
                         import cv2 as _cv2
                         ok, buf = _cv2.imencode(".jpg", frame, [int(_cv2.IMWRITE_JPEG_QUALITY), 92])
                         if ok:
-                            data = buf.tobytes()
-                            conn.sendall(struct.pack(">I", len(data)) + data)
+                            payload = buf.tobytes()
+                            conn.sendall(struct.pack(">I", len(payload)) + payload)
                         else:
                             conn.sendall(struct.pack(">I", 0))
             except Exception:
@@ -962,9 +1391,9 @@ def selftest(cfg, on_result=None):
     model = resolve_model_path(cfg["model_file"])
     detector = None
     if os.path.isfile(model):
-        detector = cv2.FaceDetectorYN.create(
-            model, "", (cfg["frame_width"], cfg["frame_height"]),
-            cfg["detect_score"], cfg["nms_threshold"], 5000)
+        detector = _create_face_detector(
+            cv2, model, (cfg["frame_width"], cfg["frame_height"]),
+            cfg["detect_score"], cfg["nms_threshold"])
     else:
         safe_print("警告: 未找到模型 %s" % model)
         logging.warning("自检: 未找到模型 %s", model)
@@ -978,18 +1407,16 @@ def selftest(cfg, on_result=None):
     for f in frames:
         brightness = float(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).mean())
         if detector is not None:
-            h, w = f.shape[:2]
-            detector.setInputSize((w, h))
-            _, det = detector.detect(f)
+            det, valid = _mon._detect_frame(cv2, detector, f, brightness, try_clahe_fallback=True)
             if det is not None and len(det) > 0:
                 total_faces += 1
-            if _mon._has_visible_face(det):
+            if valid:
                 hit += 1
     total = len(frames)
     snap = os.path.join(LOG_DIR, "selftest_frame.jpg")
     if frames:
         try:
-            cv2.imwrite(snap, frames[-1])
+            _imwrite_unicode(snap, frames[-1])
         except Exception:
             pass
 
@@ -1019,10 +1446,19 @@ def main():
     parser.add_argument("--stop", action="store_true", help="停止正在运行的实例")
     parser.add_argument("--dry-run", action="store_true", help="安全模式: 只提示不真的锁屏")
     parser.add_argument("--settings", action="store_true", help="打开设置面板(打包版内部入口)")
+    parser.add_argument("--overlay", type=float, default=None, help="显示锁屏前预警浮层(内部入口)")
     args = parser.parse_args()
 
     setup_logging()
     ensure_config_file()
+    if args.overlay is not None:
+        try:
+            import overlay
+            overlay.show_overlay(args.overlay, dry_run=args.dry_run)
+            return 0
+        except Exception as exc:
+            logging.debug("浮层预警退出: %s", exc)
+            return 1
     if args.settings:
         try:
             import settings_ui
@@ -1067,27 +1503,6 @@ def main():
     app = TrayApp(cfg, monitor)
     _APP = app
 
-    cfg_mtime = [None]
-
-    def ticker():
-        while not monitor.stop_event.is_set():
-            time.sleep(1.0)
-            try:
-                app.refresh()
-            except Exception as exc:
-                logging.warning("刷新托盘状态失败: %s", exc)
-            try:
-                mtime = os.path.getmtime(CONFIG_PATH)
-                if cfg_mtime[0] is None:
-                    cfg_mtime[0] = mtime
-                elif mtime != cfg_mtime[0]:
-                    cfg_mtime[0] = mtime
-                    app.reload_config()
-            except OSError:
-                pass
-
-    threading.Thread(target=ticker, name="tray-refresh", daemon=True).start()
-
     try:
         app.run()
     except KeyboardInterrupt:
@@ -1097,6 +1512,20 @@ def main():
         try:
             shot.stop()
         except Exception:
+            pass
+        try:
+            if monitor.thread is not None and monitor.thread.is_alive():
+                monitor.thread.join(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            holder.close()
+        except Exception:
+            pass
+        try:
+            if os.path.isfile(IPC_TOKEN_PATH):
+                os.remove(IPC_TOKEN_PATH)
+        except OSError:
             pass
         logging.info("=== 已退出 ===")
     return 0

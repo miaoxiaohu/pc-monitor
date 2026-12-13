@@ -37,6 +37,7 @@ class SettingsPanel(object):
         self.cfg = pm.load_config()
         self.vars = {}
         self._result_q = queue.Queue()
+        self._polling = False
 
         self.root = tk.Tk()
         self.root.title("PC 离开自动锁屏 · 设置")
@@ -74,6 +75,8 @@ class SettingsPanel(object):
         self._row(f2, 4, "人脸框重叠阈值 NMS", "nms_threshold", 0.1, 0.9, 0.05)
         self._check(f2, 5, "需要看到眼睛(正脸)才算人在", "require_eyes_visible")
         self._row(f2, 6, "两眼间距/脸宽最小比值(低于=侧脸)", "eye_dist_ratio_min", 0.1, 0.5, 0.01)
+        self._row(f2, 7, "最小人脸宽度占比(过滤远处路人)", "min_face_width_ratio", 0.0, 0.5, 0.01)
+        self._row(f2, 8, "无人防抖缓冲(秒, 防低头误报)", "noface_confirm_seconds", 0.0, 30.0, 0.5)
 
         # ---- 防误锁保护 ----
         f3 = ttk.LabelFrame(wrap, text=FIELD_TEXT["guard"], padding=8)
@@ -81,8 +84,10 @@ class SettingsPanel(object):
         self._row(f3, 0, "全黑判定亮度(低于视为无信号)", "black_threshold", 0, 50, 1)
         self._row(f3, 1, "无信号持续(秒)后提示", "black_seconds", 1, 120, 1)
         self._row(f3, 2, "环境过暗不锁屏亮度(低于不锁)", "min_brightness", 0, 200, 1)
-        self._check(f3, 3, "还需键盘鼠标静止才锁屏", "require_idle")
-        self._row(f3, 4, "键鼠静止时长(秒)", "idle_seconds", 5, 3600, 5)
+        self._check(f3, 3, "键鼠活跃免锁(静止后才锁屏)", "require_idle")
+        self._row(f3, 4, "键鼠静止时长(秒)", "idle_seconds", 1, 3600, 1)
+        self._check(f3, 5, "全屏视频/PPT演示自动免锁", "exempt_fullscreen")
+        self._check(f3, 6, "锁屏前弹出顶部倒计时浮层", "lock_warning_overlay")
 
         # ---- 系统与自启 ----
         f4 = ttk.LabelFrame(wrap, text=FIELD_TEXT["system"], padding=8)
@@ -109,7 +114,9 @@ class SettingsPanel(object):
         self._row(f5, 4, "旧截图保留天数(0 = 不按天清理)", "screenshot_retention_days", 0, 365, 1)
         self._row(f5, 5, "最多保留张数(0 = 不限量)", "screenshot_max_files", 0, 9999, 50)
         ttk.Label(f5, text="保存目录:").grid(row=6, column=0, sticky="w", padx=6, pady=4)
-        ttk.Label(f5, text=os.path.join(pm.BASE_DIR, "shots"), foreground="#555555").grid(
+        shot_rel = str(self.cfg.get("screenshot_dir", "shots") or "shots")
+        shot_dir = os.path.normpath(shot_rel if os.path.isabs(shot_rel) else os.path.join(pm.BASE_DIR, shot_rel))
+        ttk.Label(f5, text=shot_dir, foreground="#555555").grid(
             row=6, column=1, sticky="w", padx=6, pady=4)
 
         # ---- 底部按钮 ----
@@ -168,11 +175,15 @@ class SettingsPanel(object):
         self.vars["nms_threshold"].set(str(c.get("nms_threshold", 0.3)))
         self.vars["require_eyes_visible"].set(bool(c.get("require_eyes_visible", True)))
         self.vars["eye_dist_ratio_min"].set(str(c.get("eye_dist_ratio_min", 0.25)))
+        self.vars["min_face_width_ratio"].set(str(c.get("min_face_width_ratio", 0.06)))
+        self.vars["noface_confirm_seconds"].set(str(c.get("noface_confirm_seconds", 1.5)))
         self.vars["black_threshold"].set(str(c.get("black_threshold", 2)))
         self.vars["black_seconds"].set(str(c.get("black_seconds", 5)))
         self.vars["min_brightness"].set(str(c.get("min_brightness", 12)))
-        self.vars["require_idle"].set(bool(c.get("require_idle", False)))
-        self.vars["idle_seconds"].set(str(c.get("idle_seconds", 60)))
+        self.vars["require_idle"].set(bool(c.get("require_idle", True)))
+        self.vars["idle_seconds"].set(str(c.get("idle_seconds", 5)))
+        self.vars["exempt_fullscreen"].set(bool(c.get("exempt_fullscreen", True)))
+        self.vars["lock_warning_overlay"].set(bool(c.get("lock_warning_overlay", True)))
         self.vars["autostart"].set(pm.is_autostart_enabled())
         self.vars["screenshot_enabled"].set(bool(c.get("screenshot_enabled", False)))
         self.vars["screenshot_on_noface"].set(bool(c.get("screenshot_on_noface", True)))
@@ -183,36 +194,63 @@ class SettingsPanel(object):
         self.vars["screenshot_retention_days"].set(str(int(c.get("screenshot_retention_days", 7))))
         self.vars["screenshot_max_files"].set(str(int(c.get("screenshot_max_files", 500))))
 
+    @staticmethod
+    def _check_range(val, lo, hi, label):
+        if val < lo or val > hi:
+            raise ValueError("%s 必须在 %s ~ %s 之间" % (label, lo, hi))
+        return val
+
     def _collect(self):
         c = dict(self.cfg)
-        c["lock_after_seconds"] = float(self.vars["lock_after_seconds"].get())
-        c["lock_cooldown_seconds"] = float(self.vars["lock_cooldown_seconds"].get())
-        c["startup_grace_seconds"] = float(self.vars["startup_grace_seconds"].get())
+        c["lock_after_seconds"] = self._check_range(
+            float(self.vars["lock_after_seconds"].get()), 1.0, 3600.0, "无人锁屏秒数")
+        c["lock_cooldown_seconds"] = self._check_range(
+            float(self.vars["lock_cooldown_seconds"].get()), 0.0, 3600.0, "锁定冷却时间")
+        c["startup_grace_seconds"] = self._check_range(
+            float(self.vars["startup_grace_seconds"].get()), 0.0, 600.0, "启动宽限期")
         c["dry_run_lock"] = bool(self.vars["dry_run_lock"].get())
         c["notify_on_lock"] = bool(self.vars["notify_on_lock"].get())
-        c["camera_index"] = int(self.vars["camera_index"].get())
+        c["camera_index"] = self._check_range(
+            int(self.vars["camera_index"].get()), 0, 16, "摄像头序号")
         res = self.vars["resolution"].get()
         for name, w, h in RESOLUTIONS:
             if name == res:
                 c["frame_width"], c["frame_height"] = w, h
-        c["detect_score"] = float(self.vars["detect_score"].get())
-        c["detect_interval_ms"] = int(self.vars["detect_interval_ms"].get())
-        c["nms_threshold"] = float(self.vars["nms_threshold"].get())
+        c["detect_score"] = self._check_range(
+            float(self.vars["detect_score"].get()), 0.05, 0.99, "人脸置信度阈值")
+        c["detect_interval_ms"] = self._check_range(
+            int(self.vars["detect_interval_ms"].get()), 50, 5000, "检测间隔")
+        c["nms_threshold"] = self._check_range(
+            float(self.vars["nms_threshold"].get()), 0.05, 0.99, "NMS 阈值")
         c["require_eyes_visible"] = bool(self.vars["require_eyes_visible"].get())
-        c["eye_dist_ratio_min"] = float(self.vars["eye_dist_ratio_min"].get())
-        c["black_threshold"] = float(self.vars["black_threshold"].get())
-        c["black_seconds"] = float(self.vars["black_seconds"].get())
-        c["min_brightness"] = float(self.vars["min_brightness"].get())
+        c["eye_dist_ratio_min"] = self._check_range(
+            float(self.vars["eye_dist_ratio_min"].get()), 0.05, 0.6, "两眼间距最小比值")
+        c["min_face_width_ratio"] = self._check_range(
+            float(self.vars["min_face_width_ratio"].get()), 0.0, 0.5, "最小人脸宽度占比")
+        c["noface_confirm_seconds"] = self._check_range(
+            float(self.vars["noface_confirm_seconds"].get()), 0.0, 30.0, "无人防抖缓冲")
+        c["black_threshold"] = self._check_range(
+            float(self.vars["black_threshold"].get()), 0.0, 100.0, "全黑判定亮度")
+        c["black_seconds"] = self._check_range(
+            float(self.vars["black_seconds"].get()), 0.5, 300.0, "无信号持续秒数")
+        c["min_brightness"] = self._check_range(
+            float(self.vars["min_brightness"].get()), 0.0, 255.0, "环境过暗亮度")
         c["require_idle"] = bool(self.vars["require_idle"].get())
-        c["idle_seconds"] = float(self.vars["idle_seconds"].get())
+        c["idle_seconds"] = self._check_range(
+            float(self.vars["idle_seconds"].get()), 1.0, 7200.0, "键鼠静止时长")
+        c["exempt_fullscreen"] = bool(self.vars["exempt_fullscreen"].get())
+        c["lock_warning_overlay"] = bool(self.vars["lock_warning_overlay"].get())
         c["screenshot_enabled"] = bool(self.vars["screenshot_enabled"].get())
         c["screenshot_on_noface"] = bool(self.vars["screenshot_on_noface"].get())
         c["screenshot_on_face"] = bool(self.vars["screenshot_on_face"].get())
         c["screenshot_on_lock"] = bool(self.vars["screenshot_on_lock"].get())
         c["screenshot_camera_overlay"] = bool(self.vars["screenshot_camera_overlay"].get())
-        c["screenshot_interval_seconds"] = int(float(self.vars["screenshot_interval_seconds"].get() or 0))
-        c["screenshot_retention_days"] = int(float(self.vars["screenshot_retention_days"].get() or 0))
-        c["screenshot_max_files"] = int(float(self.vars["screenshot_max_files"].get() or 0))
+        c["screenshot_interval_seconds"] = self._check_range(
+            int(float(self.vars["screenshot_interval_seconds"].get() or 0)), 0, 86400, "定时截图间隔")
+        c["screenshot_retention_days"] = self._check_range(
+            int(float(self.vars["screenshot_retention_days"].get() or 0)), 0, 3650, "旧截图保留天数")
+        c["screenshot_max_files"] = self._check_range(
+            int(float(self.vars["screenshot_max_files"].get() or 0)), 0, 99999, "最多保留张数")
         return c
 
     # ---------------------------------------------------------------- 动作
@@ -237,17 +275,18 @@ class SettingsPanel(object):
         self._on_close()
 
     def _on_reset(self):
-        c = dict(pm.DEFAULT_CONFIG)
-        with open(pm.CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(c, f, indent=2, ensure_ascii=False)
-        self.cfg = c
+        self.cfg = dict(pm.DEFAULT_CONFIG)
         self._load_values()
-        messagebox.showinfo("已恢复默认", "默认配置已写回 config.json, 保存后生效。")
+        messagebox.showinfo("已恢复默认", "界面已恢复默认值, 点击“保存并生效”后写入配置。")
 
     def _on_selftest(self):
         """子线程做检测, 结果经队列回主线程刷新(跨线程直接调 tkinter 不安全)。"""
+        try:
+            cfg = self._collect()
+        except (ValueError, TypeError) as exc:
+            messagebox.showerror("自检失败", "参数填写有误: %s" % exc)
+            return
         self.test_label.configure(text="自检中…", foreground="#555555")
-        cfg = self._collect()
 
         def worker():
             try:
@@ -256,7 +295,9 @@ class SettingsPanel(object):
                 self._result_q.put("自检异常: %s" % exc)
 
         threading.Thread(target=worker, name="selftest", daemon=True).start()
-        self.root.after(200, self._poll_test_result)
+        if not self._polling:
+            self._polling = True
+            self.root.after(200, self._poll_test_result)
 
     def _poll_test_result(self):
         try:
